@@ -1,0 +1,214 @@
+#include <WiFi.h>
+#include <time.h>
+#include <WebServer.h>
+#include <WiFiClientSecure.h>
+#include <UniversalTelegramBot.h>
+#include <Wire.h>
+#include "MAX30105.h"
+#include "heartRate.h"
+#include <MPU6050.h>
+#include <TinyGPS++.h>
+
+// ---------------- WiFi ----------------
+const char* ssid = "P A W A R";
+const char* password = "_____YOUR___PASSWORD____";
+
+// ---------------- Telegram ----------------
+#define BOTtoken "8611881647"
+#define CHAT_ID "8299548045"
+
+WiFiClientSecure client;
+UniversalTelegramBot bot(BOTtoken, client);
+
+// ---------------- Web Server ----------------
+WebServer server(80);
+
+// ---------------- Sensors ----------------
+MAX30105 particleSensor;
+MPU6050 mpu;
+TinyGPSPlus gps;
+HardwareSerial gpsSerial(2);
+
+// ---------------- Variables ----------------
+String alertHistory = "";
+long lastBeat = 0;
+float bpm = 0;
+bool fallDetected = false;
+int emgValue = 0;
+
+float lat = 19.1308109;
+float lon = 72.9382131;
+
+HardwareSerial gsmSerial(1);
+
+#define EMG_PIN 34
+unsigned long lastAlertTime = 0;
+
+// ---------------- HTML ----------------
+String getHTML() {
+  String html = "<!DOCTYPE html><html><head>";
+
+  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+  html += "<meta http-equiv='refresh' content='2'>";
+  html += "<script src='https://cdn.jsdelivr.net/npm/chart.js'></script>";
+
+  html += "<style>";
+  html += "body{font-family:Arial;background:#f4f8f7;color:#222;margin:0;}";
+  html += "h2{background:#0f9d58;color:white;padding:15px;text-align:center;}";
+  html += ".card{background:white;padding:15px;margin:10px;border-radius:10px;";
+  html += "box-shadow:0 4px 10px rgba(0,0,0,0.1);}";
+  html += ".alert{color:red;font-weight:bold;}";
+  html += ".ok{color:green;font-weight:bold;}";
+  html += "</style></head><body>";
+
+  html += "<h2>EPICARE - SEIZURE ALERT SYSTEM</h2>";
+
+  html += "<div class='card'>BPM: " + String(bpm) + "</div>";
+  html += "<div class='card'>EMG: " + String(emgValue) + "</div>";
+
+  html += "<div class='card'>Fall: ";
+  html += fallDetected ? "<span class='alert'>YES</span>" : "<span class='ok'>NO</span>";
+  html += "</div>";
+
+  html += "<div class='card'>Seizure: ";
+  html += (bpm >= 50) ? "<span class='alert'>YES</span>" : "<span class='ok'>NO</span>";
+  html += "</div>";
+
+  html += "<div class='card'>Location: ";
+  html += String(lat, 6) + ", " + String(lon, 6);
+  html += "</div>";
+
+  html += "</body></html>";
+
+  return html;
+}
+
+void handleRoot() {
+  server.send(200, "text/html", getHTML());
+}
+
+// ---------------- TIME ----------------
+String getTime() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo)) return "Time Err";
+
+  char buffer[30];
+  strftime(buffer, sizeof(buffer), "%H:%M:%S", &timeinfo);
+  return String(buffer);
+}
+
+// ---------------- SETUP ----------------
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(21, 22);
+  pinMode(EMG_PIN, INPUT);
+
+  gsmSerial.begin(9600, SERIAL_8N1, 16, 17);
+
+  // GSM Init
+  gsmSerial.println("AT");
+  delay(1000);
+  gsmSerial.println("AT+CMGF=1");
+  delay(1000);
+
+  // WiFi
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println("\nWiFi Connected");
+
+  // Time sync
+  configTime(19800, 0, "pool.ntp.org");
+
+  // Telegram SSL
+  client.setInsecure();
+
+  // Web server
+  server.on("/", handleRoot);
+  server.begin();
+
+  // Sensors
+  if (!particleSensor.begin(Wire)) {
+    Serial.println("MAX30102 not found");
+    while (1);
+  }
+  particleSensor.setup();
+  mpu.initialize();
+
+  // Telegram startup
+  bot.sendMessage(CHAT_ID, "System Started", "");
+}
+
+// ---------------- LOOP ----------------
+void loop() {
+  updateBPM();
+  updateEMG();
+  detectFall();
+  checkAlert();
+
+  server.handleClient();
+}
+
+// ---------------- SMS ----------------
+void sendSMS(String msg) {
+  gsmSerial.println("AT+CMGS=\"+91XXXXXXXXXX\"");
+  delay(1000);
+
+  gsmSerial.print(msg);
+  delay(500);
+
+  gsmSerial.write(26);
+  delay(3000);
+}
+
+// ---------------- ALERT ----------------
+void checkAlert() {
+  bool seizureDetected = (bpm >= 50);
+
+  if (seizureDetected && millis() - lastAlertTime > 15000) {
+    lastAlertTime = millis();
+
+    String message = "SEIZURE ALERT\n";
+    message += "BPM: " + String(bpm) + "\n";
+    message += "EMG: " + String(emgValue) + "\n";
+
+    bot.sendMessage(CHAT_ID, message, "");
+    sendSMS(message);
+  }
+}
+
+// ---------------- BPM ----------------
+void updateBPM() {
+  long irValue = particleSensor.getIR();
+
+  if (irValue < 10000) {
+    bpm = 0;
+    return;
+  }
+
+  if (checkForBeat(irValue)) {
+    long delta = millis() - lastBeat;
+    lastBeat = millis();
+
+    float newBpm = 60 / (delta / 1000.0);
+    if (newBpm > 40 && newBpm < 180)
+      bpm = newBpm;
+  }
+}
+
+// ---------------- EMG ----------------
+void updateEMG() {
+  emgValue = analogRead(EMG_PIN);
+}
+
+// ---------------- FALL ----------------
+void detectFall() {
+  int16_t ax, ay, az;
+  mpu.getAcceleration(&ax, &ay, &az);
+
+  float acc = sqrt(ax * ax + ay * ay + az * az) / 16384.0;
+  fallDetected = (acc > 2.5);
+}

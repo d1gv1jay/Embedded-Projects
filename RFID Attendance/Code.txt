@@ -1,0 +1,166 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <SPI.h>
+#include <MFRC522.h>
+
+#define SS_PIN 21
+#define RST_PIN 22
+#define BUZZER 15
+
+MFRC522 rfid(SS_PIN, RST_PIN);
+
+// 🔹 WiFi
+const char* ssid = "OPPO F19 Pro";
+const char* password = "say my name";
+
+// 🔹 Google Script URL
+String serverName = "https://script.google.com/macros/s/AKfycbzqhsXYYmGmq_1GC8ejC0NweqClj5AYKKDjdT2kzqZgNW3805I3L8SUYLT88iz0P8IFxQ/exec";
+
+// 🔹 RFID Data
+String validUIDs[] = {
+  "CAB68480",
+  "AF1035CB",
+  "EF1F74CB",
+  "EA338480",
+  "5A718381",
+  "5A46AA80",
+  "EA64A380"
+};
+
+String names[] = {
+  "Shravani",
+  "Rajnikant",
+  "Goldy Bhai",
+  "Devendra Fadnavis",
+  "Eknath Shinde",
+  "Modi Ji",
+  "Vijay Thalapathi"
+};
+
+// 🔹 Status tracking
+String lastStatus[] = {"OUT","OUT","OUT","OUT","OUT","OUT"};
+
+String lastUID = "";
+unsigned long lastScanTime = 0;
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(BUZZER, OUTPUT);
+  digitalWrite(BUZZER, LOW);
+
+  SPI.begin(18, 19, 23, 21);
+  rfid.PCD_Init();
+
+  Serial.println("Connecting to WiFi...");
+  WiFi.begin(ssid, password);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println("\nWiFi Connected ✅");
+  Serial.println("Scan RFID card...");
+}
+
+void loop() {
+
+  if (!rfid.PICC_IsNewCardPresent()) return;
+  if (!rfid.PICC_ReadCardSerial()) return;
+
+  // 🔹 Read UID
+  String uid = "";
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 0x10) uid += "0";
+    uid += String(rfid.uid.uidByte[i], HEX);
+  }
+  uid.toUpperCase();
+
+  Serial.println("UID: " + uid);
+
+  // 🔹 Smart duplicate protection
+  unsigned long currentTime = millis();
+  if (uid == lastUID && (currentTime - lastScanTime < 3000)) {
+    Serial.println("Duplicate ignored ⚠️");
+    return;
+  }
+  lastUID = uid;
+  lastScanTime = currentTime;
+
+  int totalUsers = sizeof(validUIDs) / sizeof(validUIDs[0]);
+  String studentName = "";
+  bool valid = false;
+  int index = -1;
+
+  for (int i = 0; i < totalUsers; i++) {
+    if (uid == validUIDs[i]) {
+      studentName = names[i];
+      valid = true;
+      index = i;
+      break;
+    }
+  }
+
+  if (valid) {
+
+    String status = "";
+
+    // 🔹 Toggle IN / OUT
+    if (lastStatus[index] == "OUT") {
+      status = "IN";
+      lastStatus[index] = "IN";
+    } else {
+      status = "OUT";
+      lastStatus[index] = "OUT";
+    }
+
+    Serial.println("Attendance Marked ✅ (" + status + ")");
+
+    // 🔊 Success beep
+    digitalWrite(BUZZER, HIGH);
+    delay(200);
+    digitalWrite(BUZZER, LOW);
+
+    sendToGoogleSheets(studentName, uid, status);
+
+  } else {
+    Serial.println("Access Denied ❌");
+
+    // 🔊 Error beep
+    for (int i = 0; i < 3; i++) {
+      digitalWrite(BUZZER, HIGH);
+      delay(100);
+      digitalWrite(BUZZER, LOW);
+      delay(100);
+    }
+  }
+
+  delay(1000); // fast response
+}
+
+void sendToGoogleSheets(String name, String uid, String status) {
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    HTTPClient http;
+
+    String encodedName = name;
+    encodedName.replace(" ", "%20");
+
+    String url = serverName + "?name=" + encodedName + "&uid=" + uid + "&status=" + status;
+
+    Serial.println("Sending data...");
+    Serial.println(url);
+
+    http.begin(url);
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+
+    int httpResponseCode = http.GET();
+
+    Serial.print("HTTP Response: ");
+    Serial.println(httpResponseCode);
+
+    http.end();
+  }
+}
